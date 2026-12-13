@@ -247,6 +247,9 @@ logs (and the apps' – each app adds a file to `/etc/dk-srv/logrotate.d/`) are 
 so a log that suddenly grows is cut off within the hour (`etc/dk-srv.logrotate`). sysstat (the
 performance history behind `sar`) writes a new file every day; its own setting `UMASK=0027` (a
 marked block in `/etc/sysstat/sysstat`) makes those `640` too – a one-time `chmod` wouldn't last.
+The same for Ubuntu's monthly rotation of `dpkg.log`, `alternatives.log` and `ubuntu-advantage.log`:
+its own files in `/etc/logrotate.d/` created the new log `644` (on 2026-12-01 the weekly report found
+them readable again) – their `create` lines now say `0640`.
 The nightly check reports any log file more open than `640`.
 
 **See for yourself.** `journalctl --disk-usage` · `timedatectl timesync-status` ·
@@ -290,10 +293,17 @@ sudo aureport --summary
 `dk-aide-check` (two drop-ins change what Ubuntu's timer runs and when – CIS wants a systemd
 timer). It compares the server with the database, renews the database, and sorts every change:
 - **explained**: the file belongs to a package installed/updated/removed since the last check
-  (`/var/log/dpkg.log`; for removed packages, the list of every package's files from the last check
-  is kept – so an old kernel removed by `apt autoremove` isn't an alarm), or updates regenerate it
-  (`ld.so.cache`, initrd, grub.cfg, the EFI boot files) and packages were updated, or an install
-  script – or you – noted it as changed on purpose
+  (`/var/log/dpkg.log` and last month's `dpkg.log.1`; for removed packages, the list of every
+  package's files from the last check is kept – so an old kernel removed by `apt autoremove` isn't an
+  alarm; `/lib/…` and `/usr/lib/…` count as the same file, because dpkg still knows many files only
+  by the old name, e.g. rsyslog's `dmesg.service`; a module's `__pycache__/*.pyc` belongs to its
+  `.py`), or updates regenerate it (`ld.so.cache`, initrd, the `/boot/vmlinuz` links, grub.cfg, the
+  EFI boot files) and packages were updated, or it's a **snap refresh** (snapd adds a mount unit for
+  the new revision of a snap and removes the oldest one's, plus root's data folder
+  `/root/snap/<snap>/<revision>` – counted as explained only if the revision is installed now, or gone
+  for a removed one, and the unit mounts exactly that snap's file / only runs `snap run`), or a
+  folder whose times/size changed only (its added or removed files are listed themselves), or an
+  install script – or you – noted it as changed on purpose
 - **sensitive**: unexplained, in a place an intruder would change (users, sudo, SSH, PAM, cron,
   systemd, nginx, `/etc/dk-srv`, the root-owned clones `/opt/dk-*`, programs, `/boot`, `/root`,
   websites in `/var/www`, and every app's `AIDE_SENSITIVE` places) → **urgent
@@ -302,7 +312,8 @@ timer). It compares the server with the database, renews the database, and sorts
 
 The log says **what** changed for every entry: `(content, size, mtime)` is a real change;
 `(inode)` or only times usually is not. Left out entirely: places that change all the time
-(uploads, backups, logs, caches, databases) and shell/editor histories (`.bash_history`,
+(uploads, backups, logs, caches – also apt's and snapd's, databases, the Livepatch snap's status
+files) and shell/editor histories (`.bash_history`,
 `.viminfo`, …) – see `hardening/files/aide-90-dk-srv` and the apps' `AIDE_EXCLUDE`. The EFI partition (`/boot/efi`) is
 checked **without inode numbers**: it's a FAT filesystem, which has none – Linux makes them up at
 every mount, so every restart looked like a change.

@@ -12,6 +12,18 @@
 !/var/lib/aide
 !/var/lib/usg
 !/var/log
+# apt's download cache and its package lists in binary form (pkgcache.bin …): rewritten by every
+# `apt update`; a .deb is checked against its signature when it's installed, not here
+!/var/cache/apt
+# snapd's and Ubuntu Pro's caches and run-time files, the Livepatch snap's own status files – they
+# change every day (`snap` itself, the snap images and the snaps' systemd units are still checked)
+!/var/cache/snapd
+!/var/cache/motd-news$
+!/run/snapd/lock
+!/run/ubuntu-advantage
+!/run/ufw\.lock$
+!/run/unattended-upgrades\.(progress|lock|pid)$
+!/var/snap/canonical-livepatch/common
 
 # Shell, editor and tool histories of root and the administrator: they change with every use (e.g.
 # /root/.viminfo after `sudo vim`). Everything else in the home folders stays in – root's and the

@@ -10,11 +10,16 @@
 # files. Every night this compares the server with them, accepts the current state as the new one
 # and sorts every change:
 #   explained   the file belongs to a package that was installed/updated since the last check
-#               (/var/log/dpkg.log; for files of packages removed since then, the list of every
-#               package's files from the last check is kept) – or is one that updates regenerate
-#               (ld.so.cache, a kernel's initrd, grub.cfg, the EFI boot files, …) and packages were
-#               updated – or one of the install scripts (or you, with `expect`) changed it
-#               on purpose (noted in /var/lib/dk-srv/aide-expected)
+#               (/var/log/dpkg.log and dpkg.log.1; for files of packages removed since then, the
+#               list of every package's files from the last check is kept; /lib/… and /usr/lib/…
+#               count as the same file, and a module's __pycache__/*.pyc belongs to its .py) – or is
+#               one that updates regenerate (ld.so.cache, a kernel's initrd and the /boot/vmlinuz
+#               links, grub.cfg, the EFI boot files, …) and packages were updated – or a snap
+#               refresh (snapd's mount units and service files for the new revision of a snap that
+#               is installed now, and the old revision's going away) – or a folder whose
+#               times/size changed only (its added/removed files are listed themselves) – or one
+#               of the install scripts (or you, with `expect`) changed it on purpose (noted in
+#               /var/lib/dk-srv/aide-expected)
 #   sensitive   unexplained, and in a place an intruder would change: users and passwords, sudo,
 #               SSH (also authorized_keys), PAM, cron, systemd units, nginx, /etc/dk-srv and the
 #               root-owned clones in /opt, programs in /usr/local or /usr/bin, websites in /var/www,
@@ -32,8 +37,8 @@ set -u
 : "${DPKG_LOG:=/var/log/dpkg.log}"
 : "${LOG_FILE:=$DK_LOG_DIR/aide-check.log}"
 : "${DPKG_INFO:=/var/lib/dpkg/info}"
-: "${GENERATED_RE:=^(/etc/(ld\.so\.cache|alternatives/|ssl/certs/|apparmor\.d/cache|mailcap|fonts/)|/boot/(initrd\.img|grub/grub\.cfg|grub/grubenv|grub/x86_64-efi/|grub/i386-pc/|efi/)|/usr/share/(mime|icons|glib-2\.0/schemas)/|/usr/lib/[^/]+/(gdk-pixbuf|gio/modules)|/var/lib/)}"
-: "${SENSITIVE_RE:=^(/etc/(passwd|shadow|group|gshadow|sudoers|sudoers\.d/|ssh/|pam\.d/|security/|crontab|cron\.|systemd/system/|nginx/|dk-srv/|apt/sources|apt/trusted|ld\.so|profile|bash\.bashrc|environment|hosts$|audit/|apparmor)|/root/|/home/[^/]+/\.ssh/|/usr/local/|/usr/s?bin/|/usr/lib/systemd/|/boot/|/var/www/|/opt/dk-)}"
+: "${GENERATED_RE:=^(/etc/(ld\.so\.cache|alternatives/|ssl/certs/|apparmor\.d/cache|mailcap|fonts/)|/boot/(initrd\.img|vmlinuz(\.old)?$|grub/grub\.cfg|grub/grubenv|grub/x86_64-efi/|grub/i386-pc/|efi/)|/usr/share/(mime|icons|glib-2\.0/schemas)/|/usr/lib/[^/]+/(gdk-pixbuf|gio/modules)|/var/lib/)}"
+: "${SENSITIVE_RE:=^(/etc/(passwd|shadow|group|gshadow|sudoers|sudoers\.d/|ssh/|pam\.d/|security/|crontab|cron\.|systemd/system/|nginx/|dk-srv/|apt/sources|apt/trusted|ld\.so|profile|bash\.bashrc|environment|hosts$|audit/|apparmor)|/root/(?!snap/)|/home/[^/]+/\.ssh/|/usr/local/|/usr/s?bin/|/usr/lib/systemd/|/boot/|/var/www/|/opt/dk-)}"
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 2; }
 case "${1:-}" in
   "") ;;
@@ -72,7 +77,10 @@ if [ ! -s "$AIDE_DB" ]; then
   exit 0
 fi
 since=$(date -d "@$(stat -c %Y "$AIDE_DB")" '+%F %T')
-work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+# (the work folder is in $DK_STATE, which AIDE leaves out – in /tmp every check saw the last one's
+# folder go and its own appear)
+mkdir -p "$DK_STATE"
+work=$(mktemp -d -p "$DK_STATE" aide-check.XXXXXX); trap 'rm -rf "$work"' EXIT
 # take the list of expected changes now (what install scripts add while the check runs counts next time)
 [ -s "$DK_STATE/aide-expected" ] && mv "$DK_STATE/aide-expected" "$work/expected" || : > "$work/expected"
 
@@ -89,17 +97,24 @@ if [ "$rc" -ge 14 ]; then
 fi
 [ -s "$AIDE_DB_NEW" ] && mv -f "$AIDE_DB_NEW" "$AIDE_DB" && chmod 600 "$AIDE_DB"
 
-# packages installed or updated since the last check
+# packages installed or updated since the last check – also in last month's log: Ubuntu rotates
+# dpkg.log on the 1st at midnight, so an update after one check and before the rotation is only in
+# dpkg.log.1 at the next check
+dpkg_logs=(); for f in "$DPKG_LOG.1" "$DPKG_LOG"; do [ -r "$f" ] && dpkg_logs+=("$f"); done   # (mawk stops at a missing file)
 awk -v since="$since" '($1 " " $2) >= since && ($3 == "install" || $3 == "upgrade" || $3 == "configure" || $3 == "remove" || $3 == "purge") { sub(/:.*/, "", $4); print $4 }' \
-  "$DPKG_LOG" 2>/dev/null | sort -u > "$work/packages"
+  "${dpkg_logs[@]}" /dev/null 2>/dev/null | sort -u > "$work/packages"
 
 # every package's files as they were at the last check ("path<TAB>package") – for files of
 # packages removed since then (e.g. an old kernel's /boot/vmlinuz-… after `apt autoremove`), which
 # dpkg doesn't know any more
 snapshot="$DK_STATE/aide-dpkg-files.gz"
-python3 -I - "$work/report.json" "$work/expected" "$work/packages" "$SENSITIVE_RE" "$GENERATED_RE" "$snapshot" > "$work/result" <<'EOF'
-import gzip, json, re, subprocess, sys
-report_file, expected_file, packages_file, sensitive_re, generated_re, snapshot_file = sys.argv[1:7]
+# the snap revisions installed now ("name revision") – snap refreshes don't show in dpkg.log: snapd
+# adds a mount unit (and enables it) for each new revision and removes the oldest one's
+command -v snap > /dev/null && snap list --all --unicode=never --color=never 2>/dev/null \
+  | awk 'NR > 1 && NF >= 3 { print $1, $3 }' > "$work/snaps" || : > "$work/snaps"
+python3 -I - "$work/report.json" "$work/expected" "$work/packages" "$SENSITIVE_RE" "$GENERATED_RE" "$snapshot" "$work/snaps" > "$work/result" <<'EOF'
+import gzip, json, os, re, subprocess, sys
+report_file, expected_file, packages_file, sensitive_re, generated_re, snapshot_file, snaps_file = sys.argv[1:8]
 try:
     report = json.load(open(report_file))
 except Exception:
@@ -107,26 +122,60 @@ except Exception:
 entries = [(kind, path) for kind in ('added', 'removed', 'changed') for path in (report.get(kind) or {})]
 expected = [l.strip().rstrip('/') for l in open(expected_file) if l.strip()]
 packages = {l.strip() for l in open(packages_file) if l.strip()}
-# which package each file belongs to (one dpkg call for all)
-owner = {}
+snaps = {tuple(l.split()[:2]) for l in open(snaps_file) if len(l.split()) >= 2}
+# which package each file belongs to (one dpkg call for all). Also asked under another name:
+# - /usr/lib/… as /lib/… and the other way round (Ubuntu 24.04 is "usrmerged", but dpkg still knows
+#   many files only under the old name – e.g. rsyslog's /lib/systemd/system/dmesg.service)
+# - a module's compiled copy (…/__pycache__/x.cpython-312.pyc, not in any package's list – Python's
+#   package scripts write it) by its source …/x.py, a __pycache__ folder by the folder it's in
+USRMERGE = re.compile(r'^/(usr/)?(bin|sbin|lib|lib32|lib64|libx32)(/.*)?$')
+PYC = re.compile(r'^(.*)/__pycache__/([^/]+?)\.cpython-[0-9]+(?:\.opt-[0-9]+)?\.pyc$')
+PYCACHE = re.compile(r'^(.*)/__pycache__$')
+def pyc_source(path):
+    m = PYC.match(path)
+    if m:
+        return f'{m.group(1)}/{m.group(2)}.py'
+    m = PYCACHE.match(path)
+    return m.group(1) if m else None
+def other_names(path):
+    names = [path]
+    src = pyc_source(path)
+    if src:
+        names.append(src)
+    for n in list(names):
+        m = USRMERGE.match(n)
+        if m:
+            names.append(('/' if m.group(1) else '/usr/') + m.group(2) + (m.group(3) or ''))
+    return names
 paths = sorted({p for _, p in entries})
-for i in range(0, len(paths), 500):
-    out = subprocess.run(['dpkg', '-S', *paths[i:i + 500]], capture_output=True, text=True).stdout
+names = {p: other_names(p) for p in paths}
+found = {}
+queries = sorted({n for ns in names.values() for n in ns})
+for i in range(0, len(queries), 500):
+    out = subprocess.run(['dpkg', '-S', *queries[i:i + 500]], capture_output=True, text=True).stdout
     for line in out.splitlines():
         if ': ' in line:
             pkgs, path = line.split(': ', 1)
-            owner.setdefault(path, set()).update(p.split(':')[0].strip() for p in pkgs.split(','))
+            found.setdefault(path, set()).update(p.split(':')[0].strip() for p in pkgs.split(','))
 # not known to dpkg any more: the list from the last check
-missing = {p for p in paths if p not in owner}
+missing = {n for n in queries if n not in found}
 if missing:
     try:
         with gzip.open(snapshot_file, 'rt', encoding='utf-8', errors='replace') as f:
             for line in f:
                 path, _, pkg = line.rstrip('\n').partition('\t')
                 if path in missing:
-                    owner.setdefault(path, set()).add(pkg)
+                    found.setdefault(path, set()).add(pkg)
     except OSError:
         pass
+owner = {}
+for p, ns in names.items():
+    pkgs = set().union(*(found.get(n, set()) for n in ns))
+    if pkgs:
+        owner[p] = pkgs
+# Python itself updated: its package scripts compile every module again
+python_updated = any(re.match(r'^(lib)?python3(\.[0-9]+)?(-minimal|-stdlib)?$', p) for p in packages)
+
 # what changed, in words (AIDE's "details": sha256 -> content, perm -> rights, …)
 WORDS = {'size': 'size', 'perm': 'rights', 'uid': 'owner', 'user': 'owner', 'gid': 'group', 'group': 'group',
          'inode': 'inode', 'linkcount': 'links', 'linkname': 'link target', 'modify_time': 'mtime',
@@ -140,13 +189,125 @@ def what(path):
         if w not in words:
             words.append(w)
     return f" ({', '.join(words)})" if words else ''
+# --- snap refreshes ---------------------------------------------------------------------------
+# snapd keeps a snap's last revisions (here 2): a refresh adds /etc/systemd/system/snap-<name>-<rev>.mount
+# (enabled: links in *.target.wants/), the snap file /var/lib/snapd/snaps/<name>_<rev>.snap, root's
+# data folder /root/snap/<name>/<rev> and /var/snap/<name>/<rev>, rewrites the snap's service units
+# (snap.<name>.<app>.service), and removes the oldest revision's. Explained only if it fits what's
+# installed now: an added revision is installed (`snap list --all`), a removed one isn't, a mount
+# unit mounts exactly that snap file, a service unit only runs `snap run`.
+kind_of = {path: kind for kind, path in entries}
+by_name = {}
+for name, rev in snaps:
+    by_name.setdefault(name, set()).add(rev)
+UNITS = '/etc/systemd/system'
+SNAP_NAME = r'[a-z0-9][a-z0-9-]*(?:_[a-z0-9]{1,10})?'
+SNAP_REV = r'x?[0-9]+'
+def unescape(s):    # systemd's unit names: "-" in a path component is "\x2d"
+    return re.sub(r'\\x([0-9a-fA-F]{2})', lambda m: chr(int(m.group(1), 16)), s)
+def read(path):
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            return f.read()
+    except OSError:
+        return None
+def link_to(path, target):
+    try:
+        return os.readlink(path) == target
+    except OSError:
+        return False
+def rev_fits(name, rev, kind):
+    if kind == 'added':
+        return (name, rev) in snaps
+    if kind == 'removed':
+        return (name, rev) not in snaps
+    return (name, rev) in snaps    # changed: still installed
+def mount_unit(base):
+    m = re.fullmatch(r'snap-([^-]+)-(' + SNAP_REV + r')\.mount', base)
+    if not m:
+        return None
+    name = unescape(m.group(1))
+    return (name, m.group(2)) if re.fullmatch(SNAP_NAME, name) else None
+def mount_unit_ok(base, name, rev):
+    text = read(f'{UNITS}/{base}')
+    return text is not None \
+        and re.findall(r'^What=(.*)$', text, re.M) == [f'/var/lib/snapd/snaps/{name}_{rev}.snap'] \
+        and re.findall(r'^Where=(.*)$', text, re.M) == [f'/snap/{name}/{rev}']
+def service_unit_ok(base):
+    text = read(f'{UNITS}/{base}')
+    if text is None or not re.search(r'^X-Snappy=yes$', text, re.M):
+        return False
+    execs = re.findall(r'^Exec[A-Za-z]*=[-@+!:]*(.*)$', text, re.M)
+    return all(e.startswith('/usr/bin/snap run ') for e in execs)
+# 1st pass: the revisions that came or went (mount units, snap files, data folders)
+refreshed = set()
+def revision_change(kind, path):
+    m = re.fullmatch(UNITS + r'/(snap-[^/]+\.mount)', path)
+    if m and (nr := mount_unit(m.group(1))):
+        name, rev = nr
+        return rev_fits(name, rev, kind) and (kind == 'removed' or mount_unit_ok(m.group(1), name, rev)) and name
+    m = re.fullmatch(r'/var/lib/snapd/snaps/(' + SNAP_NAME + r')_(' + SNAP_REV + r')\.snap', path)
+    if m and kind in ('added', 'removed'):
+        return rev_fits(m.group(1), m.group(2), kind) and m.group(1)
+    m = re.fullmatch(r'(?:/root/snap|/var/snap)/(' + SNAP_NAME + r')/(' + SNAP_REV + r')', path)
+    if m and kind in ('added', 'removed'):
+        return rev_fits(m.group(1), m.group(2), kind) and m.group(1)
+    return False
+for kind, path in entries:
+    name = revision_change(kind, path)
+    if name:
+        refreshed.add(name)
+def by_snap(kind, path):
+    if revision_change(kind, path):
+        return True
+    # links that enable a mount unit (multi-user.target.wants/, snapd.mounts.target.wants/ …)
+    m = re.fullmatch(UNITS + r'/[^/]+\.wants/(snap-[^/]+\.mount)', path)
+    if m and (nr := mount_unit(m.group(1))):
+        name, rev = nr
+        return rev_fits(name, rev, kind) and (kind == 'removed'
+            or (link_to(path, f'{UNITS}/{m.group(1)}') and mount_unit_ok(m.group(1), name, rev)))
+    # files inside a data folder that came or went as a whole
+    m = re.fullmatch(r'((?:/root/snap|/var/snap)/(' + SNAP_NAME + r')/(' + SNAP_REV + r'))/.+', path)
+    if m and kind in ('added', 'removed'):
+        return kind_of.get(m.group(1)) == kind and rev_fits(m.group(2), m.group(3), kind)
+    # the "current" link of a data folder: to an installed revision
+    m = re.fullmatch(r'(?:/root/snap|/var/snap)/(' + SNAP_NAME + r')/current', path)
+    if m:
+        if kind == 'removed':
+            return m.group(1) not in by_name
+        try:
+            return os.readlink(path) in by_name.get(m.group(1), set())
+        except OSError:
+            return False
+    # a refreshed snap's service units (and the links that enable them)
+    m = re.fullmatch(UNITS + r'/(?:[^/]+\.wants/)?(snap\.(' + SNAP_NAME + r')\.[^/]+\.(?:service|timer|socket))', path)
+    if m and m.group(2) in refreshed:
+        if kind == 'removed':
+            return True
+        if path != f'{UNITS}/{m.group(1)}' and not link_to(path, f'{UNITS}/{m.group(1)}'):
+            return False
+        return service_unit_ok(m.group(1))
+    return False
+
+# --- folders whose times/size changed only -------------------------------------------------------
+# A folder's mtime/ctime (and size, link count) change whenever a file in it is added, removed or
+# renamed – those files are listed themselves (or are left out on purpose: caches, logs). A folder
+# with a new inode, other rights or owner still counts.
+FOLDER_ONLY = {'modify_time', 'change_time', 'access_time', 'size', 'block_count', 'bcount', 'linkcount'}
+def folder_times_only(kind, path):
+    if kind != 'changed' or os.path.islink(path) or not os.path.isdir(path):
+        return False
+    attrs = set(details.get(path) or {})
+    return bool(attrs) and attrs <= FOLDER_ONLY
+
 sens = re.compile(sensitive_re)
 generated = re.compile(generated_re)
 explained, sensitive, other = [], [], []
 for kind, path in entries:
     by_us = any(path == e or path.startswith(e + '/') for e in expected)
-    by_update = bool(owner.get(path, set()) & packages) or (bool(packages) and path not in owner and bool(generated.search(path)))
-    if by_us or by_update:
+    by_update = bool(owner.get(path, set()) & packages) or (bool(packages) and path not in owner and bool(generated.search(path))) \
+        or (python_updated and pyc_source(path) is not None)
+    if by_us or by_update or by_snap(kind, path) or folder_times_only(kind, path):
         explained.append(path)
     elif sens.search(path):
         sensitive.append(f'{kind} {path}' + (what(path) if kind == 'changed' else ''))
@@ -165,7 +326,7 @@ read -r _ total explained sensitive other < <(grep '^COUNTS' "$work/result")
 summary="$(date '+%F %T') changes=$total explained=$explained sensitive=$sensitive other=$other"
 echo "$summary" >> "$DK_STATE/aide-history"
 tail -n 60 "$DK_STATE/aide-history" > "$DK_STATE/aide-history.tmp" && mv "$DK_STATE/aide-history.tmp" "$DK_STATE/aide-history"
-log "$total changes: $explained explained (updates or the install scripts), $sensitive unexplained in sensitive places, $other unexplained elsewhere"
+log "$total changes: $explained explained (updates, snap refreshes, folder times, the install scripts), $sensitive unexplained in sensitive places, $other unexplained elsewhere"
 grep -E '^(SENSITIVE|OTHER) ' "$work/result" | head -200 | sed 's/^/    /' | tee -a "$LOG_FILE" > /dev/null
 
 if [ "$sensitive" -gt 0 ]; then

@@ -418,6 +418,19 @@ part_logging() {
   if [ -e /etc/sysstat/sysstat ]; then
     echo "UMASK=0027" | set_block /etc/sysstat/sysstat cis
   fi
+  # Ubuntu's own rotation of a few logs creates the new, empty file readable for everyone ("create
+  # 644 root root" in /etc/logrotate.d/dpkg, alternatives, ubuntu-pro-client) – so the chmod below
+  # lasted only until the next monthly rotation (2026-12-01: dpkg.log, alternatives.log,
+  # ubuntu-advantage.log readable again). There the rotation now creates them 640. (These are
+  # package configuration files: 60-dk-srv-keep-config keeps the change at updates, a package's new
+  # version is saved next to it as .dpkg-dist – the weekly report lists those.)
+  local lr
+  for lr in /etc/logrotate.d/dpkg /etc/logrotate.d/alternatives /etc/logrotate.d/ubuntu-pro-client /etc/logrotate.d/ubuntu-advantage-tools; do
+    [ -f "$lr" ] || continue
+    # only modes more open than 640 (readable for others or writable for the group) – 600 stays 600
+    sed -E 's/^([[:space:]]*create[[:space:]]+)0?6([0-7][1-7]|[2367][0-7])([[:space:]]|$)/\10640\3/' "$lr" \
+      | put_text "$lr" "$(stat -c '%a' "$lr")" "$(stat -c '%U:%G' "$lr")"
+  done
   # log files: not readable for everyone, not writable for the group (except the login records,
   # which have their own rules)
   local n=0
